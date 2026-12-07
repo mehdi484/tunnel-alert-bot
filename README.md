@@ -1,0 +1,120 @@
+# tunnel-alert
+
+Telegram alerts when a tunnel, server or service goes down, and again when it comes back.
+One script installs it on Ubuntu or Debian; a setup wizard asks for the bot and finds what to watch.
+
+[فارسی](README.fa.md)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mehdi484/tunnel-alert-bot/main/install.sh | sudo bash
+```
+
+```
+🔴 Router tunnel is DOWN
+🖥 vps-frankfurt
+📝 wg0: last handshake 412s ago
+🕒 2026-12-08 14:02:11
+
+🟢 Router tunnel is back UP
+🖥 vps-frankfurt
+⏱ Downtime: 7 min 40 s
+```
+
+## What it can watch
+
+| Type | Healthy when |
+|---|---|
+| `wireguard` | a peer (or any peer) on the interface did a handshake in the last `max_age` seconds |
+| `ping` | at least `min_ok` of `count` pings come back (e.g. the far end of a tunnel) |
+| `tcp` | a TCP port accepts connections (relay servers, SSH, panels) |
+| `http` | a URL answers with the expected status, optionally containing some text |
+| `service` | a systemd service is `active` (BackPack, Xray, x-ui, OpenVPN, accel-ppp…) |
+| `interface` | a network interface exists and is up (`ppp0`, `tun0`, `gre1`…) |
+| `command` | any shell command exits with 0 |
+| `any` / `all` | a group: one alert only when all members are down (main path + backup) |
+
+The wizard finds WireGuard peers and running tunnel/proxy services by itself and asks
+which ones to watch.
+
+## Features
+
+- Alerts on state changes only, after `fail_threshold` failures in a row (no flapping spam),
+  with the downtime in the recovery message and an optional reminder while still down.
+- If Telegram is unreachable (common on servers in Iran), alerts are queued and sent when
+  it is back, marked with how late they are. Supports an HTTP proxy or a relay URL.
+- Bot commands: `/status`, `/check`, `/mute 60`, `/unmute`, `/id`. Only the chats in the
+  config get answers.
+- Persian or English messages.
+- Survives restarts: an outage that started before a reboot is still reported when it ends.
+- Python 3 standard library only, nothing else to install. Runs as a systemd service.
+
+## Install
+
+You need a bot token from [@BotFather](https://t.me/BotFather) (`/newbot`). Run the
+one-liner above as root and answer the questions. The wizard:
+
+1. checks the token, then waits for you to send `/start` to the bot and picks up your chat id
+   (works for groups and channels too);
+2. asks for the server name, language, check interval and reminders;
+3. offers the WireGuard peers and tunnel services it found, then lets you add ping, TCP,
+   HTTP, service, interface and command checks, and combine a main path with its backup;
+4. runs every check once, sends a test message and starts the service.
+
+### GitHub is blocked on the server
+
+Download the repo as a zip on another machine, copy it to the server, then:
+
+```bash
+unzip tunnel-alert-bot-main.zip && cd tunnel-alert-bot-main && sudo bash install.sh
+```
+
+### Telegram is blocked on the server
+
+Either set `proxy = http://host:port` in the config, or deploy the tiny
+[Cloudflare Worker](docs/cloudflare-worker.js) and set `api_base` to its URL.
+The wizard asks for both when the token check fails.
+
+### Unattended install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/mehdi484/tunnel-alert-bot/main/install.sh -o install.sh
+sudo TA_NONINTERACTIVE=1 TA_TOKEN=123:abc TA_CHAT_ID=123456 TA_SERVER_NAME=relay-1 \
+     TA_LANGUAGE=en TA_PING_HOSTS=10.0.0.1,1.1.1.1 TA_SERVICES=xray,nginx TA_WG=all bash install.sh
+```
+
+Other variables: `TA_API_BASE`, `TA_PROXY`, `TA_INTERVAL`, `TA_FAIL_THRESHOLD`,
+`TA_REMIND_EVERY` (seconds), `TA_WG=none`, `TA_SKIP_TELEGRAM_CHECK=1`.
+
+## Use
+
+```
+tunnel-alert check        run all checks now and print the result
+tunnel-alert test         send a test message
+tunnel-alert edit         edit the config, validate it and restart
+tunnel-alert logs         follow the log
+tunnel-alert chat-id      list chats that messaged the bot
+tunnel-alert reconfigure  run the wizard again
+tunnel-alert update       install the latest version (keeps the config)
+tunnel-alert uninstall    remove it
+```
+
+The config lives in `/etc/tunnel-alert/config.ini` (mode 600, it holds the token).
+Every option is explained in [config.example.ini](config.example.ini).
+
+### One bot, many servers
+
+Use the same token everywhere and give each server its own `server_name`. Only one
+server can read bot commands, so set `commands = false` on the others (the wizard asks).
+Alerts work on all of them.
+
+## Uninstall
+
+```bash
+sudo tunnel-alert uninstall
+```
+
+It asks before deleting `/etc/tunnel-alert`.
+
+## License
+
+MIT
