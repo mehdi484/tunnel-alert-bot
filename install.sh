@@ -9,7 +9,7 @@
 #
 # Unattended install: set TA_NONINTERACTIVE=1 and TA_TOKEN, TA_CHAT_ID (plus optional
 # TA_SERVER_NAME, TA_LANGUAGE, TA_API_BASE, TA_PROXY, TA_INTERVAL, TA_FAIL_THRESHOLD,
-# TA_REMIND_EVERY, TA_PING_HOSTS, TA_SERVICES, TA_WG=all|none).
+# TA_REMIND_EVERY, TA_PING_HOSTS, TA_SERVICES, TA_WG=all|none, TA_PPP=all|none).
 
 set -euo pipefail
 
@@ -294,9 +294,90 @@ detect_services() {
   done
 }
 
+need_pkg() {  # need_pkg COMMAND PACKAGE
+  command -v "$1" >/dev/null && return 0
+  command -v apt-get >/dev/null || { warn "Install $2 yourself for this check"; return 0; }
+  info "Installing $2"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$2" </dev/null >/dev/null 2>&1 || warn "apt-get install $2 failed"
+}
+
+detect_ppp() {
+  command -v accel-cmd >/dev/null || return 0
+  local rows line user ip type lbl mode=${TA_PPP:-ask}
+  [ "$mode" = none ] && return 0
+  rows=$(accel-cmd show sessions username,ip,type 2>/dev/null | awk -F'|' 'NR>2 {gsub(/ /,""); if ($1!="") print $1" "$2" "$3}' | sort -u -k1,1)
+  [ -n "$rows" ] || return 0
+  echo "   accel-ppp (SSTP / L2TP / PPTP / PPPoE) sessions connected now:"
+  while read -r user ip type; do
+    [ -n "$user" ] || continue
+    if [ "$mode" = all ] || yesno "Monitor $type user $user ($ip)?" Y; then
+      ask lbl "Name for it" "$type $user"
+      add_check "ppp-$user" "$lbl" "type = ppp"$'\n'"username = $user"
+    fi
+  done <<<"$rows"
+}
+
+detect_openvpn() {
+  local f cns cn lbl
+  for f in /run/openvpn-server/status-*.log /run/openvpn/*status* /var/log/openvpn/*status* /etc/openvpn/*status*.log /etc/openvpn/server/*status*.log /var/log/openvpn-status.log; do
+    [ -f "$f" ] || continue
+    cns=$(python3 -c 'import sys
+sys.path.insert(0, "'"$APP_DIR"'")
+import tunnel_alert as t
+print("\n".join(t.openvpn_clients(open(sys.argv[1], errors="replace").read())))' "$f" 2>/dev/null || true)
+    [ -n "$cns" ] || continue
+    echo "   OpenVPN clients connected now ($f):"
+    while read -r cn; do
+      [ -n "$cn" ] || continue
+      if yesno "Monitor OpenVPN client $cn?" Y; then
+        ask lbl "Name for it" "OpenVPN $cn"
+        add_check "ovpn-$cn" "$lbl" "type = openvpn"$'\n'"common_name = $cn"$'\n'"status_file = $f"
+      fi
+    done <<<"$cns"
+  done
+}
+
+detect_ipsec() {
+  command -v swanctl >/dev/null || return 0
+  local conns c lbl
+  conns=$(swanctl --list-conns 2>/dev/null | awk -F: '/^[^ \t][^:]*: /{print $1}' | sort -u)
+  [ -n "$conns" ] || return 0
+  for c in $conns; do
+    if yesno "Monitor IPsec connection $c?" Y; then
+      ask lbl "Name for it" "IPsec $c"
+      add_check "ipsec-$c" "$lbl" "type = ipsec"$'\n'"name = $c"
+    fi
+  done
+}
+
+detect_wifi() {
+  local d ifc lbl
+  for d in /sys/class/net/*/wireless; do
+    [ -e "$d" ] || continue
+    ifc=$(basename "$(dirname "$d")")
+    if yesno "Monitor this server's Wi-Fi link $ifc?" Y; then
+      need_pkg iw iw
+      ask lbl "Name for it" "Wi-Fi $ifc"
+      add_check "wifi-$ifc" "$lbl" "type = wifi"$'\n'"interface = $ifc"$'\n'"min_signal = -80"
+    fi
+  done
+}
+
+snmp_probe() {  # snmp_probe HOST COMMUNITY
+  need_pkg snmpwalk snmp
+  if snmpwalk -v2c -c "$2" -Oqv -t 2 -r 1 "$1" 1.3.6.1.2.1.1.5 >/dev/null 2>&1; then
+    ok "SNMP answers on $1 ($(snmpwalk -v2c -c "$2" -Oqv -t 2 -r 1 "$1" 1.3.6.1.2.1.1.5 2>/dev/null | tr -d '"'))"
+  else
+    warn "No SNMP answer from $1. On MikroTik run:"
+    warn "  /snmp set enabled=yes"
+    warn "  /snmp community set [find default=yes] addresses=<this server's IP>/32"
+    warn "On Ubiquiti: Services > SNMP Agent > enable. The check is added anyway."
+  fi
+}
+
 menu_checks() {
   [ "$INTERACTIVE" = 1 ] || return 0
-  local choice host port url unit name cmd lbl
+  local choice host port url unit name cmd lbl comm vendor sig user
   while :; do
     echo
     echo "   Add another check:"
@@ -304,8 +385,14 @@ menu_checks() {
     echo "     2) TCP port (e.g. a relay server 1.2.3.4:443)"
     echo "     3) HTTP(S) URL"
     echo "     4) systemd service"
-    echo "     5) Network interface (ppp0, tun0, ...)"
-    echo "     6) Custom command (exit code 0 = OK)"
+    echo "     5) SSTP / L2TP / PPTP / PPPoE connection (by user name or peer IP)"
+    echo "     6) OpenVPN client (by common name)"
+    echo "     7) IPsec connection"
+    echo "     8) Radio link (MikroTik / Ubiquiti, over SNMP)"
+    echo "     9) Interface on a router (MikroTik ether1, lte1, sstp-out1..., over SNMP)"
+    echo "    10) This server's network interface (ppp0, tun0, gre1...)"
+    echo "    11) This server's Wi-Fi"
+    echo "    12) Custom command (exit code 0 = OK)"
     echo "     0) Done"
     ask choice "Choice" "0"
     case $choice in
@@ -321,10 +408,42 @@ menu_checks() {
       4) ask unit "Service name" ""; [ -n "$unit" ] || continue
          ask lbl "Name" "$unit"
          add_check "svc-$unit" "$lbl" "type = service"$'\n'"unit = $unit" ;;
-      5) ask name "Interface" ""; [ -n "$name" ] || continue
+      5) ask user "User name (accel-ppp), or empty to use the peer IP" ""
+         if [ -n "$user" ]; then
+           ask lbl "Name" "ppp $user"
+           add_check "ppp-$user" "$lbl" "type = ppp"$'\n'"username = $user"
+         else
+           ask host "Peer IP of the ppp link" ""; [ -n "$host" ] || continue
+           ask lbl "Name" "ppp $host"
+           add_check "ppp-$host" "$lbl" "type = ppp"$'\n'"peer_ip = $host"
+         fi ;;
+      6) ask name "Common name" ""; [ -n "$name" ] || continue
+         ask lbl "Name" "OpenVPN $name"
+         add_check "ovpn-$name" "$lbl" "type = openvpn"$'\n'"common_name = $name" ;;
+      7) ask name "Connection name (as in swanctl / ipsec.conf)" ""; [ -n "$name" ] || continue
+         ask lbl "Name" "IPsec $name"
+         add_check "ipsec-$name" "$lbl" "type = ipsec"$'\n'"name = $name" ;;
+      8) ask host "Radio IP" ""; [ -n "$host" ] || continue
+         ask vendor "Vendor: mikrotik or ubiquiti" "mikrotik"
+         ask comm "SNMP community" "public"
+         ask sig "Alert when the signal is weaker than (dBm)" "-80"
+         ask lbl "Name" "radio $host"
+         snmp_probe "$host" "$comm"
+         add_check "radio-$host" "$lbl" "type = radio"$'\n'"host = $host"$'\n'"vendor = $vendor"$'\n'"community = $comm"$'\n'"min_signal = $sig"$'\n'"min_clients = 1" ;;
+      9) ask host "Router IP" ""; ask name "Interface name on the router" ""; [ -n "$host" ] && [ -n "$name" ] || continue
+         ask comm "SNMP community" "public"
+         ask lbl "Name" "$name on $host"
+         snmp_probe "$host" "$comm"
+         add_check "snmpif-$host-$name" "$lbl" "type = snmp_interface"$'\n'"host = $host"$'\n'"community = $comm"$'\n'"interface = $name" ;;
+      10) ask name "Interface" ""; [ -n "$name" ] || continue
          ask lbl "Name" "interface $name"
          add_check "if-$name" "$lbl" "type = interface"$'\n'"name = $name" ;;
-      6) ask cmd "Command" ""; [ -n "$cmd" ] || continue
+      11) ask name "Wi-Fi interface" "wlan0"
+         ask sig "Alert when the signal is weaker than (dBm)" "-80"
+         need_pkg iw iw
+         ask lbl "Name" "Wi-Fi $name"
+         add_check "wifi-$name" "$lbl" "type = wifi"$'\n'"interface = $name"$'\n'"min_signal = $sig" ;;
+      12) ask cmd "Command" ""; [ -n "$cmd" ] || continue
          ask lbl "Name" "custom"
          add_check "cmd-$lbl" "$lbl" "type = command"$'\n'"command = $cmd"$'\n'"timeout = 30" ;;
       *) break ;;
@@ -356,6 +475,10 @@ wizard_checks() {
   echo
   echo "${B}3. What to watch${N}"
   detect_wireguard
+  detect_ppp
+  detect_openvpn
+  detect_ipsec
+  detect_wifi
   detect_services
   local h hosts=${TA_PING_HOSTS:-}
   for h in ${hosts//,/ }; do add_check "ping-$h" "ping $h" "type = ping"$'\n'"host = $h"$'\n'"count = 3"$'\n'"min_ok = 1"; done

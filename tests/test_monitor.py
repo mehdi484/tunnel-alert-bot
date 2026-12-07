@@ -148,5 +148,119 @@ class HelpersTest(unittest.TestCase):
         self.assertGreater(len(s.checks), 5)
 
 
+ACCEL = """ ifname |   username    | calling-sid |    ip     | type | comp | state  |  uptime
+--------+---------------+-------------+-----------+------+------+--------+----------
+ sstp0  | mikrotik-iran | 127.0.0.1   | 10.67.0.3 | sstp |      | active | 12:10:06
+ l2tp1  | office        | 5.6.7.8     | 10.67.0.9 | l2tp |      | start  | 00:00:02
+"""
+
+
+class FakeRun:
+    def __init__(self, outputs):
+        self.outputs, self.calls = outputs, []
+
+    def __call__(self, cmd, timeout):
+        self.calls.append(cmd)
+        for key, val in self.outputs.items():
+            if key in " ".join(cmd):
+                return val
+        return 1, ""
+
+
+class ConnectionChecksTest(unittest.TestCase):
+    def setUp(self):
+        self._run, self._which = ta._run, ta.shutil.which
+
+    def tearDown(self):
+        ta._run, ta.shutil.which = self._run, self._which
+
+    def fake(self, outputs, which=("accel-cmd", "swanctl", "snmpwalk", "iw")):
+        ta._run = FakeRun(outputs)
+        ta.shutil.which = lambda name: "/usr/bin/" + name if name in which else None
+
+    def test_ppp_accel(self):
+        self.fake({"accel-cmd": (0, ACCEL)})
+        ok, detail = ta.check_ppp({"username": "mikrotik-iran"})
+        self.assertTrue(ok)
+        self.assertEqual(detail, "sstp mikrotik-iran 10.67.0.3 active, up 12:10:06")
+        self.assertFalse(ta.check_ppp({"username": "office"})[0])  # not active yet
+        self.assertTrue(ta.check_ppp({"peer_ip": "10.67.0.3"})[0])
+        ok, detail = ta.check_ppp({"username": "nobody"})
+        self.assertFalse(ok)
+        self.assertIn("no accel-ppp session", detail)
+
+    def test_ppp_pppd_peer(self):
+        self.fake({"addr show": (0, "5: ppp0    inet 10.0.0.1 peer 10.0.0.2/32 scope global ppp0")}, which=())
+        self.assertTrue(ta.check_ppp({"peer_ip": "10.0.0.2"})[0])
+        self.assertFalse(ta.check_ppp({"peer_ip": "10.0.0.20"})[0])
+
+    def test_openvpn_status_versions(self):
+        v1 = ("OpenVPN CLIENT LIST\nUpdated,2026-12-08 10:00:00\n"
+              "Common Name,Real Address,Bytes Received,Bytes Sent,Connected Since\n"
+              "router1,1.2.3.4:5555,100,200,2026-12-08 09:00:00\nROUTING TABLE\n")
+        v2 = "HEADER,CLIENT_LIST,...\nCLIENT_LIST,router2,1.2.3.5:1194,10.8.0.6,,1,2,2026-12-08 09:30:00,1\n"
+        v3 = "CLIENT_LIST\trouter3\t1.2.3.6:1194\t10.8.0.7\t\t1\t2\t2026-12-08 09:45:00\t1\n"
+        self.assertIn("router1", ta.openvpn_clients(v1))
+        self.assertEqual(ta.openvpn_clients(v2)["router2"][0], "1.2.3.5:1194")
+        self.assertEqual(ta.openvpn_clients(v3)["router3"][1], "2026-12-08 09:45:00")
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "status.log")
+        with open(path, "w") as f:
+            f.write(v2)
+        self.assertTrue(ta.check_openvpn({"common_name": "router2", "status_file": path})[0])
+        self.assertFalse(ta.check_openvpn({"common_name": "router9", "status_file": path})[0])
+        os.utime(path, (0, 0))
+        ok, detail = ta.check_openvpn({"common_name": "router2", "status_file": path})
+        self.assertFalse(ok)
+        self.assertIn("not updated", detail)
+
+    def test_ipsec(self):
+        self.fake({"swanctl": (0, "site-b: #3, ESTABLISHED, IKEv2\n  child: INSTALLED")})
+        self.assertTrue(ta.check_ipsec({"name": "site-b"})[0])
+        self.fake({"swanctl": (0, "")})
+        self.assertFalse(ta.check_ipsec({"name": "site-b"})[0])
+
+    def test_wifi(self):
+        self.fake({"link": (0, "Connected to aa:bb (on wlan0)\n\tSSID: Routic\n\tsignal: -61 dBm\n")})
+        self.assertEqual(ta.check_wifi({"interface": "wlan0"}), (True, "wlan0: Routic, -61 dBm"))
+        self.assertFalse(ta.check_wifi({"interface": "wlan0", "min_signal": "-55"})[0])
+        self.fake({"link": (0, "Not connected.")})
+        self.assertFalse(ta.check_wifi({"interface": "wlan0"})[0])
+        self.fake({"station dump": (0, "Station aa (on wlan0)\nStation bb (on wlan0)\n")})
+        self.assertEqual(ta.check_wifi({"interface": "wlan0", "mode": "ap"}), (True, "wlan0: 2 client(s)"))
+
+    def test_radio_mikrotik(self):
+        self.fake({
+            "14988.1.1.1.1.1.4": (0, ".1.3.6.1.4.1.14988.1.1.1.1.1.4.5 -63"),
+            "14988.1.1.1.2.1.3": (0, ""),
+        })
+        self.assertEqual(ta.check_radio({"host": "10.0.0.5"}), (True, "10.0.0.5: 1 link(s), signal -63 dBm"))
+        self.assertFalse(ta.check_radio({"host": "10.0.0.5", "min_signal": "-60"})[0])
+        self.fake({"14988": (0, ".1.3.6.1.4.1.14988.1.1.1.1.1.4.5 0")})
+        self.assertEqual(ta.check_radio({"host": "10.0.0.5"}), (False, "10.0.0.5: radio has no wireless link"))
+
+    def test_radio_ubiquiti_and_timeout(self):
+        self.fake({
+            "41112.1.4.5.1.5": (0, ".1.3.6.1.4.1.41112.1.4.5.1.5.1 -58"),
+            "41112.1.4.5.1.15": (0, ".1.3.6.1.4.1.41112.1.4.5.1.15.1 1"),
+        })
+        self.assertTrue(ta.check_radio({"host": "r", "vendor": "ubiquiti"})[0])
+        self.fake({"snmpwalk": (1, "Timeout: No Response from 10.0.0.5:161")})
+        ok, detail = ta.run_check("radio", {"host": "10.0.0.5"})
+        self.assertFalse(ok)
+        self.assertIn("no SNMP answer", detail)
+
+    def test_snmp_interface(self):
+        self.fake({
+            "31.1.1.1.1": (0, '.1.3.6.1.2.1.31.1.1.1.1.1 "ether1"\n.1.3.6.1.2.1.31.1.1.1.1.14 "sstp-out1"'),
+            "2.2.1.8.14": (0, ".1.3.6.1.2.1.2.2.1.8.14 7"),
+            "2.2.1.8.1": (0, ".1.3.6.1.2.1.2.2.1.8.1 1"),
+        })
+        self.assertEqual(ta.check_snmp_interface({"host": "rt", "interface": "ether1"}), (True, "rt ether1: up"))
+        self.assertEqual(ta.check_snmp_interface({"host": "rt", "interface": "sstp-out1"}),
+                         (False, "rt sstp-out1: lowerLayerDown"))
+        self.assertFalse(ta.check_snmp_interface({"host": "rt", "interface": "lte1"})[0])
+
+
 if __name__ == "__main__":
     unittest.main()

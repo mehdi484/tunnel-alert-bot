@@ -6,9 +6,11 @@ Standard library only (Python 3.8+). https://github.com/mehdi484/tunnel-alert-bo
 
 import argparse
 import configparser
+import glob
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -22,7 +24,7 @@ import urllib.request
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 REPO = "mehdi484/tunnel-alert-bot"
 DEFAULT_CONFIG = "/etc/tunnel-alert/config.ini"
 DEFAULT_STATE = "/var/lib/tunnel-alert/state.json"
@@ -220,13 +222,237 @@ def check_command(o):
     return rc == 0, last or "exit code %d" % rc
 
 
+def parse_table(out):
+    """Parses accel-cmd style tables: 'a | b' header, '---+---' separator, then rows."""
+    lines = [l for l in out.splitlines() if l.strip()]
+    if not lines or "|" not in lines[0]:
+        return []
+    head = [h.strip() for h in lines[0].split("|")]
+    rows = []
+    for line in lines[1:]:
+        if set(line.strip()) <= set("-+"):
+            continue
+        rows.append(dict(zip(head, [c.strip() for c in line.split("|")])))
+    return rows
+
+
+def check_ppp(o):
+    """SSTP / L2TP / PPTP / PPPoE / OpenVPN-over-ppp session, by user name or peer IP."""
+    user, peer = o.get("username", ""), o.get("peer_ip", "")
+    if shutil.which("accel-cmd"):
+        rc, out = _run(["accel-cmd", "show", "sessions", "ifname,username,ip,type,state,uptime"], 10)
+        for r in parse_table(out):
+            if (user and r.get("username") == user) or (peer and r.get("ip") == peer):
+                state = r.get("state", "?")
+                return state == "active", "%s %s %s %s, up %s" % (
+                    r.get("type", "ppp"), r.get("username", ""), r.get("ip", ""), state, r.get("uptime", "?"))
+        if rc == 0:
+            return False, "no %s session for %s" % ("accel-ppp", user or peer)
+    if peer:  # pppd based servers / clients (xl2tpd, pptpd, pppoe, sstpc)
+        _, out = _run(["ip", "-o", "addr", "show"], 10)
+        for line in out.splitlines():
+            if re.search(r"peer %s(/\d+)?\b" % re.escape(peer), line):
+                return True, "%s: peer %s up" % (line.split()[1], peer)
+        return False, "no ppp link with peer %s" % peer
+    return False, "accel-cmd not found; use peer_ip to match pppd links"
+
+
+OPENVPN_STATUS_GLOBS = (
+    "/run/openvpn-server/status-*.log", "/run/openvpn/*.status", "/run/openvpn/*status*",
+    "/var/log/openvpn/*status*", "/var/log/openvpn-status.log", "/etc/openvpn/*status*.log",
+    "/etc/openvpn/server/*status*.log", "/var/run/openvpn/*status*",
+)
+
+
+def openvpn_status_files(o=None):
+    if o and o.get("status_file"):
+        return [o["status_file"]]
+    files = []
+    for pattern in OPENVPN_STATUS_GLOBS:
+        files += [f for f in glob.glob(pattern) if os.path.isfile(f) and f not in files]
+    return files
+
+
+def openvpn_clients(text):
+    """{common_name: (real_address, connected_since)} from status-version 1, 2 or 3."""
+    clients, in_v1 = {}, False
+    for line in text.splitlines():
+        if line.startswith("CLIENT_LIST"):
+            f = re.split(r"[\t,]", line)
+            if len(f) > 3:
+                since = f[7] if len(f) > 7 else ""
+                clients[f[1]] = (f[2], since)
+        elif line.startswith("Common Name,Real Address"):
+            in_v1 = True
+        elif in_v1:
+            if line.startswith("ROUTING TABLE") or line.startswith("GLOBAL STATS"):
+                in_v1 = False
+            else:
+                f = line.split(",")
+                if len(f) >= 5:
+                    clients[f[0]] = (f[1], f[4])
+    return clients
+
+
+def check_openvpn(o):
+    cn = o["common_name"]
+    files = openvpn_status_files(o)
+    if not files:
+        return False, "no OpenVPN status file found (set status_file)"
+    max_age = int(o.get("max_age", 300))
+    for path in files:
+        try:
+            with open(path, errors="replace") as f:
+                clients = openvpn_clients(f.read())
+            age = time.time() - os.path.getmtime(path)
+        except OSError as e:
+            return False, "%s: %s" % (path, e.strerror)
+        if cn in clients:
+            if age > max_age:
+                return False, "%s not updated for %ds (is OpenVPN running?)" % (path, age)
+            return True, "%s from %s since %s" % (cn, clients[cn][0], clients[cn][1])
+    return False, "%s is not connected" % cn
+
+
+def check_ipsec(o):
+    name = o["name"]
+    if shutil.which("swanctl"):
+        _, out = _run(["swanctl", "--list-sas", "--ike", name], 15)
+    elif shutil.which("ipsec"):
+        _, out = _run(["ipsec", "status", name], 15)
+    else:
+        return False, "swanctl / ipsec not found"
+    up = re.search(r"ESTABLISHED|IPsec SA established|INSTALLED", out)
+    return bool(up), "%s: %s" % (name, "established" if up else "not established")
+
+
+def check_wifi(o):
+    """The server's own wireless interface: connected (station) or has clients (ap)."""
+    iface = o["interface"]
+    min_signal = int(o.get("min_signal", -85))
+    if o.get("mode", "station") == "ap":
+        _, out = _run(["iw", "dev", iface, "station", "dump"], 10)
+        n = len(re.findall(r"^Station ", out, re.M))
+        return n >= int(o.get("min_clients", 1)), "%s: %d client(s)" % (iface, n)
+    rc, out = _run(["iw", "dev", iface, "link"], 10)
+    if rc != 0 or "Not connected" in out:
+        return False, "%s: not connected" % iface
+    ssid = re.search(r"SSID: (.*)", out)
+    sig = re.search(r"signal: (-?\d+)", out)
+    detail = "%s: %s" % (iface, ssid.group(1).strip() if ssid else "connected")
+    if sig:
+        detail += ", %s dBm" % sig.group(1)
+        if int(sig.group(1)) < min_signal:
+            return False, detail + " (weaker than %d)" % min_signal
+    return True, detail
+
+
+# -- SNMP (routers and radios). Needs the "snmp" package (snmpwalk).
+
+class SnmpError(Exception):
+    pass
+
+
+def snmp_walk(o, oid):
+    timeout = int(o.get("timeout", 3))
+    cmd = ["snmpwalk", "-v", o.get("snmp_version", "2c"), "-c", o.get("community", "public"),
+           "-Oneq", "-t", str(timeout), "-r", "1", "%s:%s" % (o["host"], o.get("snmp_port", "161")), oid]
+    rc, out = _run(cmd, timeout * 3 + 10)
+    if rc != 0 or "Timeout" in out or "No Response" in out:
+        raise SnmpError("%s: no SNMP answer (%s)" % (o["host"], out.splitlines()[-1][:100] if out else rc))
+    res = {}
+    for line in out.splitlines():
+        if not line.startswith("."):
+            continue
+        key, _, val = line.partition(" ")
+        key, val = key.lstrip("."), val.strip().strip('"')
+        if val.startswith("No Such") or val.startswith("No more"):
+            continue
+        if key == oid or key.startswith(oid + "."):
+            res[key] = val
+    return res
+
+
+IF_STATUS = {"1": "up", "2": "down", "3": "testing", "4": "unknown", "5": "dormant",
+             "6": "notPresent", "7": "lowerLayerDown"}
+
+
+def check_snmp_interface(o):
+    """An interface on a router (MikroTik, Cisco, Ubiquiti...) must be up: sstp-out1, lte1, ether1, wlan1."""
+    name = o["interface"]
+    names = snmp_walk(o, "1.3.6.1.2.1.31.1.1.1.1") or snmp_walk(o, "1.3.6.1.2.1.2.2.1.2")
+    idx = next((k.rsplit(".", 1)[1] for k, v in names.items() if v == name), None)
+    if idx is None:
+        return False, "%s: interface %s not found" % (o["host"], name)
+    st = snmp_walk(o, "1.3.6.1.2.1.2.2.1.8." + idx)
+    val = next(iter(st.values()), "?")
+    return val == "1", "%s %s: %s" % (o["host"], name, IF_STATUS.get(val, val))
+
+
+RADIO_OIDS = {
+    # MikroTik (legacy wireless package): station-mode signal, and the registration table (AP mode).
+    "mikrotik": {"signal": ["1.3.6.1.4.1.14988.1.1.1.1.1.4", "1.3.6.1.4.1.14988.1.1.1.2.1.3"],
+                 "clients": "1.3.6.1.4.1.14988.1.1.1.2.1.3", "count_rows": True},
+    # Ubiquiti airMAX: ubntWlStatSignal and ubntWlStatStaCount.
+    "ubiquiti": {"signal": ["1.3.6.1.4.1.41112.1.4.5.1.5"],
+                 "clients": "1.3.6.1.4.1.41112.1.4.5.1.15", "count_rows": False},
+}
+
+
+def check_radio(o):
+    """A radio / wireless link: reachable over SNMP, linked, and signal at least min_signal dBm."""
+    vendor = o.get("vendor", "mikrotik").lower()
+    min_signal = int(o.get("min_signal", -80))
+    min_clients = int(o.get("min_clients", 1))
+    if vendor == "custom":
+        spec = {"signal": [o["signal_oid"]], "clients": o.get("clients_oid", ""), "count_rows": False}
+    else:
+        spec = RADIO_OIDS.get(vendor)
+        if not spec:
+            return False, "unknown vendor %s (mikrotik, ubiquiti or custom)" % vendor
+    signals = []
+    for oid in spec["signal"]:
+        for v in snmp_walk(o, oid).values():
+            try:
+                s = int(float(v))
+            except ValueError:
+                continue
+            if s < 0:  # 0 means "not associated"
+                signals.append(s)
+    clients = 0
+    if spec["clients"]:
+        rows = snmp_walk(o, spec["clients"])
+        if spec["count_rows"]:
+            clients = len(rows)
+        else:
+            clients = sum(int(v) for v in rows.values() if v.lstrip("-").isdigit())
+    links = max(clients, 1 if signals else 0)
+    if not links:
+        return False, "%s: radio has no wireless link" % o["host"]
+    best = max(signals) if signals else None
+    detail = "%s: %d link(s)" % (o["host"], links)
+    if best is not None:
+        detail += ", signal %d dBm" % best
+    if best is not None and best < min_signal:
+        return False, detail + " (weaker than %d)" % min_signal
+    if links < min_clients:
+        return False, detail + " (expected %d)" % min_clients
+    return True, detail
+
+
 CHECKS = {
     "ping": (check_ping, ["host"]),
     "tcp": (check_tcp, ["host", "port"]),
     "http": (check_http, ["url"]),
     "wireguard": (check_wireguard, []),
+    "ppp": (check_ppp, []),
+    "openvpn": (check_openvpn, ["common_name"]),
+    "ipsec": (check_ipsec, ["name"]),
     "service": (check_service, ["unit"]),
     "interface": (check_interface, ["name"]),
+    "wifi": (check_wifi, ["interface"]),
+    "radio": (check_radio, ["host"]),
+    "snmp_interface": (check_snmp_interface, ["host", "interface"]),
     "command": (check_command, ["command"]),
 }
 GROUPS = ("any", "all")
@@ -238,8 +464,11 @@ def run_check(kind, opts):
         return bool(ok), detail
     except subprocess.TimeoutExpired:
         return False, "timed out"
+    except SnmpError as e:
+        return False, str(e)
     except FileNotFoundError as e:
-        return False, "program not found: %s" % (e.filename or e)
+        hint = {"snmpwalk": " (apt install snmp)", "iw": " (apt install iw)"}.get(e.filename, "")
+        return False, "program not found: %s%s" % (e.filename or e, hint)
     except Exception as e:
         return False, "%s: %s" % (type(e).__name__, e)
 
@@ -333,6 +562,10 @@ class Settings:
                 for key in CHECKS[kind][1]:
                     if not opts.get(key):
                         errors.append("[%s]: '%s' is required for type %s" % (sec, key, kind))
+                if kind == "ppp" and not (opts.get("username") or opts.get("peer_ip")):
+                    errors.append("[%s]: type ppp needs 'username' or 'peer_ip'" % sec)
+                if kind == "radio" and opts.get("vendor", "").lower() == "custom" and not opts.get("signal_oid"):
+                    errors.append("[%s]: vendor custom needs 'signal_oid'" % sec)
             self.checks.append(Check(
                 name, kind, opts, opts.get("label") or name, flag(o, "silent", False),
                 num(o, "fail_threshold", self.fail_threshold, int, 1),

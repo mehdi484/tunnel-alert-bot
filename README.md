@@ -25,6 +25,12 @@ curl -fsSL https://raw.githubusercontent.com/mehdi484/tunnel-alert-bot/main/inst
 | Type | Healthy when |
 |---|---|
 | `wireguard` | a peer (or any peer) on the interface did a handshake in the last `max_age` seconds |
+| `ppp` | an SSTP, L2TP, PPTP or PPPoE session is up: by user name (accel-ppp) or by peer IP (pppd, xl2tpd, sstpc…) |
+| `openvpn` | a client (common name) is in the OpenVPN status file, and the file is fresh |
+| `ipsec` | an IPsec connection is established (strongSwan `swanctl` or `ipsec status`) |
+| `radio` | a radio link (MikroTik or Ubiquiti airMAX, over SNMP) answers, is linked, and the signal is at least `min_signal` dBm |
+| `snmp_interface` | an interface on a router is up, over SNMP: MikroTik `ether1`, `lte1`, `sstp-out1`, `pppoe-out1`, `wlan1`… |
+| `wifi` | this server's own Wi-Fi is connected with a good signal (or, in `ap` mode, has clients) |
 | `ping` | at least `min_ok` of `count` pings come back (e.g. the far end of a tunnel) |
 | `tcp` | a TCP port accepts connections (relay servers, SSH, panels) |
 | `http` | a URL answers with the expected status, optionally containing some text |
@@ -33,8 +39,25 @@ curl -fsSL https://raw.githubusercontent.com/mehdi484/tunnel-alert-bot/main/inst
 | `command` | any shell command exits with 0 |
 | `any` / `all` | a group: one alert only when all members are down (main path + backup) |
 
-The wizard finds WireGuard peers and running tunnel/proxy services by itself and asks
-which ones to watch.
+The wizard finds these by itself and asks which ones to watch: WireGuard peers, connected
+accel-ppp users (SSTP / L2TP / PPTP / PPPoE), OpenVPN clients, IPsec connections, the
+server's Wi-Fi, and running tunnel/proxy services.
+
+### Radios and routers (SNMP)
+
+`radio` and `snmp_interface` read the device over SNMP, so turn SNMP on there first:
+
+```
+# MikroTik
+/snmp set enabled=yes
+/snmp community set [find default=yes] addresses=SERVER_IP/32
+# Ubiquiti airMAX: Services > SNMP Agent > Enable
+```
+
+A radio counts as down when it stops answering, has no wireless link, or its signal drops
+below `min_signal`. MikroTik support covers the classic `wireless` package (RouterOS 6, and 7 with
+`wireless`); for the newer `wifi` package watch the interface with `snmp_interface` instead. Other vendors
+work with `vendor = custom` and a `signal_oid`. The installer adds the `snmp` package when needed.
 
 ## Features
 

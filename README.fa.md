@@ -20,6 +20,12 @@ curl -fsSL https://raw.githubusercontent.com/mehdi484/tunnel-alert-bot/main/inst
 | نوع | کی سالم حساب می‌شود |
 |---|---|
 | `wireguard` | یک peer (یا هر peer) روی اینترفیس در `max_age` ثانیهٔ اخیر هندشیک کرده باشد |
+| `ppp` | اتصال SSTP، L2TP، PPTP یا PPPoE برقرار باشد: با نام کاربری (accel-ppp) یا IP طرف مقابل |
+| `openvpn` | یک کلاینت OpenVPN (با common name) وصل باشد |
+| `ipsec` | یک اتصال IPsec برقرار باشد |
+| `radio` | لینک رادیویی (میکروتیک یا یوبیکیوتی، با SNMP) جواب بدهد، لینک داشته باشد و سیگنالش از `min_signal` ضعیف‌تر نباشد |
+| `snmp_interface` | یک اینترفیس روی روتر بالا باشد، با SNMP: مثلاً `ether1`، `lte1`، `sstp-out1` و `pppoe-out1` میکروتیک |
+| `wifi` | وای‌فای خود سرور وصل باشد و سیگنالش خوب باشد |
 | `ping` | دست‌کم `min_ok` تا از `count` پینگ جواب بدهد (مثلاً سر دیگر تانل) |
 | `tcp` | یک پورت TCP باز باشد (سرور رله، SSH، پنل) |
 | `http` | یک آدرس با کد درست جواب بدهد |
@@ -28,7 +34,22 @@ curl -fsSL https://raw.githubusercontent.com/mehdi484/tunnel-alert-bot/main/inst
 | `command` | هر دستوری که با کد صفر تمام شود |
 | `any` / `all` | گروه: فقط وقتی همهٔ مسیرها قطع‌اند یک هشدار بده (مسیر اصلی + پشتیبان) |
 
-ویزارد peerهای وایرگارد و سرویس‌های تانل/پروکسیِ در حال اجرا را خودش پیدا می‌کند و می‌پرسد کدام‌ها را چک کند.
+ویزارد این‌ها را خودش پیدا می‌کند و می‌پرسد کدام‌ها را چک کند: peerهای وایرگارد، کاربرهای وصل accel-ppp (SSTP، L2TP، PPTP، PPPoE)، کلاینت‌های OpenVPN، اتصال‌های IPsec، وای‌فای سرور و سرویس‌های تانل/پروکسی.
+
+### رادیو و روتر (SNMP)
+
+برای `radio` و `snmp_interface` باید SNMP روی دستگاه روشن باشد. روی میکروتیک:
+
+</div>
+
+```
+/snmp set enabled=yes
+/snmp community set [find default=yes] addresses=SERVER_IP/32
+```
+
+<div dir="rtl">
+
+روی یوبیکیوتی: Services ← SNMP Agent ← Enable. رادیو وقتی قطع حساب می‌شود که جواب ندهد، لینک وایرلس نداشته باشد یا سیگنالش از `min_signal` ضعیف‌تر شود. برای میکروتیک، پکیج wireless (همان قدیمی) پشتیبانی می‌شود؛ برای پکیج جدید wifi از `snmp_interface` استفاده کن. پکیج `snmp` را نصب‌کننده خودش نصب می‌کند.
 
 ## امکانات
 
