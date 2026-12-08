@@ -262,5 +262,61 @@ class ConnectionChecksTest(unittest.TestCase):
         self.assertFalse(ta.check_snmp_interface({"host": "rt", "interface": "lte1"})[0])
 
 
+
+class DeviceAndScheduleTest(unittest.TestCase):
+    def setUp(self):
+        self._run = ta._run
+
+    def tearDown(self):
+        ta._run = self._run
+
+    def test_device_on_several_addresses(self):
+        replies = {"10.66.0.2": "3 packets transmitted, 0 received, 100% packet loss",
+                   "10.67.0.3": "3 packets transmitted, 3 received, 0% packet loss\nrtt min/avg/max/mdev = 1.0/41.5/50.0/1.0 ms",
+                   "router.example.com": "3 packets transmitted, 0 received"}
+        ta._run = lambda cmd, timeout: (0, replies[cmd[-1]])
+        ok, detail = ta.check_ping({"host": "10.66.0.2, 10.67.0.3, router.example.com"})
+        self.assertTrue(ok)
+        self.assertEqual(detail, "10.67.0.3: 3/3 replies, 42 ms; no answer from 10.66.0.2, router.example.com")
+        ok, detail = ta.check_ping({"host": "10.66.0.2, router.example.com"})
+        self.assertEqual((ok, detail), (False, "no answer from 10.66.0.2, router.example.com"))
+
+    def test_per_check_interval_and_group_follows_fastest(self):
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "c.ini")
+        with open(path, "w") as f:
+            f.write(textwrap.dedent("""
+                [telegram]
+                token = 1:x
+                chat_id = 1
+                [general]
+                interval = 30
+                [check:router]
+                type = ping
+                host = 10.0.0.1, 10.0.0.2
+                interval = 5
+                [check:site]
+                type = tcp
+                host = 1.2.3.4
+                port = 443
+                [check:both]
+                type = any
+                checks = router, site
+            """))
+        s = ta.Settings(path)
+        self.assertEqual([c.interval for c in s.checks], [5, 30, 5])
+        s.state_file = os.path.join(d, "state.json")
+        m = ta.Monitor(s)
+        ta._run = lambda cmd, timeout: (0, "2 packets transmitted, 0 received")
+        router = s.checks[0]
+        res = m.run_checks([router, s.checks[2]])
+        self.assertEqual(set(res), {"router"})  # group waits until every member has a result
+        m.latest["site"] = (True, "open")
+        res = m.run_checks([router, s.checks[2]])
+        self.assertEqual(res["both"][0], True)
+        self.assertEqual(m.evaluate({"router": res["router"]}, 0), [])  # other checks untouched
+        self.assertIsNone(m.states["site"].ok)
+
+
 if __name__ == "__main__":
     unittest.main()

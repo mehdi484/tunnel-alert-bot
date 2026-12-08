@@ -9,7 +9,8 @@
 #
 # Unattended install: set TA_NONINTERACTIVE=1 and TA_TOKEN, TA_CHAT_ID (plus optional
 # TA_SERVER_NAME, TA_LANGUAGE, TA_API_BASE, TA_PROXY, TA_INTERVAL, TA_FAIL_THRESHOLD,
-# TA_REMIND_EVERY, TA_PING_HOSTS, TA_SERVICES, TA_WG=all|none, TA_PPP=all|none).
+# TA_REMIND_EVERY, TA_PING_HOSTS, TA_SERVICES, TA_WG=all|none, TA_PPP=all|none,
+# TA_DEVICE_HOSTS="10.0.0.2,router.example.com" TA_DEVICE_INTERVAL=10 TA_DEVICE_NAME=MikroTik).
 
 set -euo pipefail
 
@@ -381,7 +382,7 @@ menu_checks() {
   while :; do
     echo
     echo "   Add another check:"
-    echo "     1) Ping a host (e.g. the far end of a tunnel: 10.0.0.1)"
+    echo "     1) Ping a host or device (several addresses: OK while any answers)"
     echo "     2) TCP port (e.g. a relay server 1.2.3.4:443)"
     echo "     3) HTTP(S) URL"
     echo "     4) systemd service"
@@ -396,9 +397,11 @@ menu_checks() {
     echo "     0) Done"
     ask choice "Choice" "0"
     case $choice in
-      1) ask host "Host or IP" ""; [ -n "$host" ] || continue
+      1) ask host "Host or IP (several, comma separated)" ""; [ -n "$host" ] || continue
+         ask port "Every how many seconds" "$INTERVAL"
+         [[ $port =~ ^[0-9]+$ ]] && [ "$port" -ge 2 ] || port=$INTERVAL
          ask lbl "Name" "ping $host"
-         add_check "ping-$host" "$lbl" "type = ping"$'\n'"host = $host"$'\n'"count = 3"$'\n'"min_ok = 1" ;;
+         add_check "ping-$host" "$lbl" "type = ping"$'\n'"host = $host"$'\n'"count = 3"$'\n'"min_ok = 1"$'\n'"interval = $port" ;;
       2) ask host "Host or IP" ""; ask port "Port" ""; [ -n "$host" ] && [ -n "$port" ] || continue
          ask lbl "Name" "$host:$port"
          add_check "tcp-$host-$port" "$lbl" "type = tcp"$'\n'"host = $host"$'\n'"port = $port" ;;
@@ -471,9 +474,27 @@ menu_group() {
   ok "Those checks no longer alert on their own; \"$lbl\" alerts when all of them are down."
 }
 
+wizard_device() {
+  local hosts=${TA_DEVICE_HOSTS:-} iv lbl
+  echo "   ${B}Device check${N}: ping a device (e.g. your MikroTik) every few seconds, whatever"
+  echo "   connection it uses. Give all its addresses (tunnel IPs, LAN IP, public IP or domain);"
+  echo "   it counts as connected while ANY of them answers."
+  if [ -z "$hosts" ]; then
+    yesno "Add a device check?" Y || return 0
+    ask hosts "Addresses, comma separated (e.g. 10.66.0.2, 10.67.0.3, router.example.com)" ""
+  fi
+  [ -n "$hosts" ] || return 0
+  ask iv "Ping it every how many seconds" "${TA_DEVICE_INTERVAL:-10}"
+  [[ $iv =~ ^[0-9]+$ ]] && [ "$iv" -ge 2 ] || iv=10
+  ask lbl "Name" "${TA_DEVICE_NAME:-MikroTik}"
+  add_check "device-$lbl" "$lbl" "type = ping"$'\n'"host = $hosts"$'\n'"count = 2"$'\n'"min_ok = 1"$'\n'"timeout = 1"$'\n'"interval = $iv"
+  echo "   It alerts after $FAIL_THRESHOLD missed rounds, about $((iv * FAIL_THRESHOLD)) seconds."
+}
+
 wizard_checks() {
   echo
   echo "${B}3. What to watch${N}"
+  wizard_device
   detect_wireguard
   detect_ppp
   detect_openvpn

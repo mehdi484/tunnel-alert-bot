@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/mehdi484/tunnel-alert-bot/main/inst
 | `radio` | a radio link (MikroTik or Ubiquiti airMAX, over SNMP) answers, is linked, and the signal is at least `min_signal` dBm |
 | `snmp_interface` | an interface on a router is up, over SNMP: MikroTik `ether1`, `lte1`, `sstp-out1`, `pppoe-out1`, `wlan1`… |
 | `wifi` | this server's own Wi-Fi is connected with a good signal (or, in `ap` mode, has clients) |
-| `ping` | at least `min_ok` of `count` pings come back (e.g. the far end of a tunnel) |
+| `ping` | at least `min_ok` of `count` pings come back. Give several addresses (`host = 10.66.0.2, 10.67.0.3, router.example.com`) to watch a **device** whatever connection it uses: it is up while any of them answers |
 | `tcp` | a TCP port accepts connections (relay servers, SSH, panels) |
 | `http` | a URL answers with the expected status, optionally containing some text |
 | `service` | a systemd service is `active` (BackPack, Xray, x-ui, OpenVPN, accel-ppp…) |
@@ -61,6 +61,9 @@ work with `vendor = custom` and a `signal_oid`. The installer adds the `snmp` pa
 
 ## Features
 
+- **Device check, independent of connections:** ping a device such as a MikroTik on all its
+  addresses every few seconds. The wizard offers it first. Every check can have its own
+  `interval` (e.g. the router every 5 s, the rest every 30 s).
 - Alerts on state changes only, after `fail_threshold` failures in a row (no flapping spam),
   with the downtime in the recovery message and an optional reminder while still down.
 - If Telegram is unreachable (common on servers in Iran), alerts are queued and sent when

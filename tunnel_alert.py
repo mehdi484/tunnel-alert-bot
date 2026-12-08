@@ -24,7 +24,7 @@ import urllib.request
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 REPO = "mehdi484/tunnel-alert-bot"
 DEFAULT_CONFIG = "/etc/tunnel-alert/config.ini"
 DEFAULT_STATE = "/var/lib/tunnel-alert/state.json"
@@ -121,12 +121,8 @@ def _run(cmd, timeout):
     return p.returncode, p.stdout.strip()
 
 
-def check_ping(o):
-    host = o["host"]
-    count = int(o.get("count", 3))
-    timeout = int(o.get("timeout", 2))
-    min_ok = int(o.get("min_ok", 1))
-    _, out = _run(["ping", "-n", "-q", "-c", str(count), "-W", str(timeout), host],
+def _ping(host, count, timeout, gap):
+    _, out = _run(["ping", "-n", "-q", "-c", str(count), "-i", gap, "-W", str(timeout), host],
                   timeout=count * (timeout + 1) + 5)
     m = re.search(r"(\d+) (?:packets )?received", out)
     got = int(m.group(1)) if m else 0
@@ -136,7 +132,27 @@ def check_ping(o):
         detail += ", %.0f ms" % float(avg.group(1))
     elif not m and out:
         detail = "%s: %s" % (host, out.splitlines()[-1][:150])
-    return got >= min_ok, detail
+    return got, detail
+
+
+def check_ping(o):
+    """Ping one host, or a device on several addresses (tunnel IPs, LAN IP, domain):
+    OK while ANY address answers, whichever connection it comes through."""
+    hosts = [h.strip() for h in o["host"].split(",") if h.strip()]
+    count = int(o.get("count", 3))
+    timeout = int(o.get("timeout", 2))
+    min_ok = int(o.get("min_ok", 1))
+    gap = o.get("ping_interval", "0.5")
+    if len(hosts) == 1:
+        got, detail = _ping(hosts[0], count, timeout, gap)
+        return got >= min_ok, detail
+    with ThreadPoolExecutor(max_workers=len(hosts)) as ex:
+        res = list(ex.map(lambda h: _ping(h, count, timeout, gap), hosts))
+    dead = [h for h, (got, _) in zip(hosts, res) if got < min_ok]
+    for h, (got, detail) in zip(hosts, res):
+        if got >= min_ok:
+            return True, detail + ("; no answer from %s" % ", ".join(dead) if dead else "")
+    return False, "no answer from %s" % ", ".join(hosts)
 
 
 def check_tcp(o):
@@ -480,8 +496,9 @@ class ConfigError(Exception):
 
 
 class Check:
-    def __init__(self, name, kind, opts, label, silent, fail_threshold, recover_threshold, members=()):
-        self.name, self.kind, self.opts = name, kind, opts
+    def __init__(self, name, kind, opts, label, silent, fail_threshold, recover_threshold, members=(),
+                 interval=30):
+        self.name, self.kind, self.opts, self.interval = name, kind, opts, interval
         self.label, self.silent = label, silent
         self.fail_threshold, self.recover_threshold = fail_threshold, recover_threshold
         self.members = list(members)
@@ -569,12 +586,16 @@ class Settings:
             self.checks.append(Check(
                 name, kind, opts, opts.get("label") or name, flag(o, "silent", False),
                 num(o, "fail_threshold", self.fail_threshold, int, 1),
-                num(o, "recover_threshold", self.recover_threshold, int, 1), members))
-        plain = {c.name for c in self.checks if c.kind not in GROUPS}
+                num(o, "recover_threshold", self.recover_threshold, int, 1), members,
+                num(o, "interval", self.interval, int, 2)))
+        plain = {c.name: c for c in self.checks if c.kind not in GROUPS}
         for c in self.checks:
             for m in c.members:
                 if m not in plain:
                     errors.append("[check:%s]: '%s' is not a non-group check" % (c.name, m))
+            # A group without its own interval follows its fastest member.
+            if c.members and not c.opts.get("interval") and all(m in plain for m in c.members):
+                c.interval = min(plain[m].interval for m in c.members)
         if not self.checks:
             errors.append("no [check:...] sections")
         if errors:
@@ -682,6 +703,7 @@ class Monitor:
         self.muted_until = 0.0
         self.wake = threading.Event()
         self.status_requests = []
+        self.latest = {}
         self.load_state()
 
     def t(self, key, **kw):
@@ -717,17 +739,22 @@ class Monitor:
             log("cannot save state: %s" % e)
 
     # -- checking
-    def run_checks(self):
-        plain = [c for c in self.s.checks if c.kind not in GROUPS]
-        with ThreadPoolExecutor(max_workers=min(16, max(1, len(plain)))) as ex:
-            futures = {c.name: ex.submit(run_check, c.kind, c.opts) for c in plain}
-            results = {n: f.result() for n, f in futures.items()}
-        for c in self.s.checks:
-            if c.kind in GROUPS:
-                oks = [results[m][0] for m in c.members]
+    def run_checks(self, due=None):
+        """Runs the given checks (default: all); groups use their members' latest results."""
+        due = self.s.checks if due is None else due
+        plain = [c for c in due if c.kind not in GROUPS]
+        results = {}
+        if plain:
+            with ThreadPoolExecutor(max_workers=min(16, len(plain))) as ex:
+                futures = {c.name: ex.submit(run_check, c.kind, c.opts) for c in plain}
+                results = {n: f.result() for n, f in futures.items()}
+        self.latest.update(results)
+        for c in due:
+            if c.kind in GROUPS and all(m in self.latest for m in c.members):
+                oks = [self.latest[m][0] for m in c.members]
                 ok = any(oks) if c.kind == "any" else all(oks)
                 results[c.name] = (ok, " | ".join(
-                    "%s %s" % ("✓" if results[m][0] else "✗", results[m][1]) for m in c.members))
+                    "%s %s" % ("✓" if self.latest[m][0] else "✗", self.latest[m][1]) for m in c.members))
         return results
 
     def evaluate(self, results, now):
@@ -736,6 +763,8 @@ class Monitor:
         muted = now < self.muted_until
         with self.lock:
             for c in self.s.checks:
+                if c.name not in results:
+                    continue
                 ok, detail = results[c.name]
                 st = self.states[c.name]
                 st.ok, st.detail = ok, detail
@@ -862,14 +891,20 @@ class Monitor:
         threading.Thread(target=self.outbox.run, daemon=True, name="outbox").start()
         if self.s.commands:
             threading.Thread(target=self.poll_commands, args=(tg,), daemon=True, name="commands").start()
-        log("tunnel-alert %s: %d checks every %ds" % (VERSION, len(self.s.checks), self.s.interval))
-        first = True
+        log("tunnel-alert %s: %d checks (%s)" % (VERSION, len(self.s.checks), ", ".join(
+            "%s every %ds" % (c.name, c.interval) for c in self.s.checks)))
+        next_due = {c.name: 0.0 for c in self.s.checks}
+        first = force = True
         while True:
-            started = time.time()
-            results = self.run_checks()
-            for msg in self.evaluate(results, time.time()):
-                log(msg.replace("\n", " | "))
-                self.broadcast(msg)
+            now = time.time()
+            due = [c for c in self.s.checks if force or next_due[c.name] <= now + 0.05]
+            for c in due:
+                next_due[c.name] = now + c.interval
+            if due:
+                for msg in self.evaluate(self.run_checks(due), time.time()):
+                    log(msg.replace("\n", " | "))
+                    self.broadcast(msg)
+                self.save_state()
             if first and self.s.startup_message:
                 self.broadcast(self.t("started") + "\n\n" + self.status_text())
             first = False
@@ -879,8 +914,7 @@ class Monitor:
                 text = self.status_text()
                 for chat in set(requests):
                     self.outbox.put(chat, text)
-            self.save_state()
-            self.wake.wait(max(1.0, self.s.interval - (time.time() - started)))
+            force = self.wake.wait(max(0.2, min(next_due.values()) - time.time()))
             self.wake.clear()
 
 
